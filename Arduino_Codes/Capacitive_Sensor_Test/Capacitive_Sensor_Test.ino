@@ -116,13 +116,61 @@ int16_t padDelta(uint8_t i) {              // positive when touched
   return (int16_t)cap.baselineData(i) - (int16_t)cap.filteredData(i);
 }
 
+// ---------- I2C bus line check (runs BEFORE Wire, so it can never freeze) ----------
+// Reads SDA/SCL first with no internal pull ups (only the shield's 10K pull ups
+// to IOREF) and then with the Uno's internal pull ups, to tell apart:
+//   OK          : shield pull up present, line idles HIGH
+//   NO PULL UP  : line only HIGH with internal pull up -> shield pin or IOREF
+//                 not making contact (solder joint / board without IOREF)
+//   STUCK LOW   : LOW even with pull up -> short to GND, solder bridge, or a
+//                 chip holding the line low
+// Returns 0 = OK, 1 = no shield pull ups (try anyway), 2 = stuck (unusable)
+uint8_t lineState(uint8_t pin, const __FlashStringHelper *name) {
+  pinMode(pin, INPUT);         delay(5);
+  bool ext = digitalRead(pin);
+  pinMode(pin, INPUT_PULLUP);  delay(5);
+  bool in  = digitalRead(pin);
+  Serial.print(F("  ")); Serial.print(name); Serial.print(F(": "));
+  if (ext)      { Serial.println(F("OK (pulled up by the shield)")); return 0; }
+  if (in)       { Serial.println(F("NO PULL UP from the shield")); return 1; }
+  Serial.println(F("STUCK LOW")); return 2;
+}
+
+// If the MPR121 was interrupted mid transfer it can hold SDA low. Clocking
+// SCL up to 9 times usually frees it (standard I2C bus recovery).
+void recoverBus() {
+  pinMode(SDA, INPUT_PULLUP);
+  for (uint8_t i = 0; i < 9 && !digitalRead(SDA); i++) {
+    pinMode(SCL, OUTPUT); digitalWrite(SCL, LOW); delayMicroseconds(10);
+    pinMode(SCL, INPUT_PULLUP);                   delayMicroseconds(10);
+  }
+}
+
+uint8_t checkBusLines() {
+  Serial.println(F("Checking I2C lines (SDA = A4, SCL = A5)..."));
+  uint8_t a = lineState(SDA, F("SDA"));
+  uint8_t b = lineState(SCL, F("SCL"));
+  if (a == 2 || b == 2) {
+    Serial.println(F("  Trying I2C bus recovery (9 clock pulses)..."));
+    recoverBus();
+    a = lineState(SDA, F("SDA"));
+    b = lineState(SCL, F("SCL"));
+  }
+  return a > b ? a : b;
+}
+
 // ---------- I2C scan ----------
 uint8_t scanI2C() {
   uint8_t found = 0, mpr = 0;
   Serial.println(F("Scanning I2C bus..."));
   for (uint8_t a = 0x08; a < 0x78; a++) {
     Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) {
+    uint8_t err = Wire.endTransmission();
+    if (err == 5) {                          // 5 = timeout (AVR Wire)
+      Serial.println(F("  I2C TIMEOUT: the bus is stuck, stopping scan."));
+      break;
+    }
+    if (err == 0) {
       Serial.print(F("  device at "));
       hex2(a);
       if (a >= 0x5A && a <= 0x5D) {
@@ -374,16 +422,29 @@ void setup() {
   Serial.println(F("Adafruit 12 x Capacitive Touch Shield (MPR121) test"));
   line();
 
+  uint8_t bus = checkBusLines();
+  if (bus == 2) {
+    Serial.println(F("I2C LINE STUCK LOW. Fix this first:"));
+    Serial.println(F("  * unplug USB for 5 s and plug back in (resets the MPR121 too)"));
+    Serial.println(F("  * look for solder bridges on SDA/SCL (the 2 pins after AREF) and A4/A5"));
+    Serial.println(F("  * make sure the shield sits straight, not shifted by one pin"));
+    while (true) delay(10);
+  }
+  if (bus == 1) {
+    Serial.println(F("  WARNING: shield pull ups not seen. Check the solder joints on SDA, SCL"));
+    Serial.println(F("  and IOREF (first pin of the power header). Trying anyway..."));
+  }
+
   Wire.begin();
-#if defined(WIRE_HAS_TIMEOUT)
-  Wire.setWireTimeout(25000, true);        // don't hang if the bus is stuck
+#if defined(ARDUINO_ARCH_AVR) || defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(25000, true);        // 25 ms: never hang on a bad bus
 #endif
 
   i2cAddr = scanI2C();
   if (!i2cAddr) {
     Serial.println(F("MPR121 NOT FOUND. Check:"));
     Serial.println(F("  * all header pins soldered, especially SDA/SCL next to AREF and IOREF"));
-    Serial.println(F("  * shield fully seated on the Uno"));
+    Serial.println(F("  * shield fully seated on the Uno, with no other shield in between"));
     Serial.println(F("  * board without an IOREF pin? bridge the shield's pull up jumper to 5V"));
     while (true) delay(10);
   }
