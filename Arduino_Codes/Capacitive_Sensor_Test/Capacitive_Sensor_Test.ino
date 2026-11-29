@@ -117,33 +117,64 @@ int16_t padDelta(uint8_t i) {              // positive when touched
 }
 
 // ---------- I2C bus line check (runs BEFORE Wire, so it can never freeze) ----------
-// Reads SDA/SCL first with no internal pull ups (only the shield's 10K pull ups
-// to IOREF) and then with the Uno's internal pull ups, to tell apart:
-//   OK          : shield pull up present, line idles HIGH
-//   NO PULL UP  : line only HIGH with internal pull up -> shield pin or IOREF
-//                 not making contact (solder joint / board without IOREF)
-//   STUCK LOW   : LOW even with pull up -> short to GND, solder bridge, or a
-//                 chip holding the line low
-// Returns 0 = OK, 1 = no shield pull ups (try anyway), 2 = stuck (unusable)
+// A pin that is not connected to anything can read HIGH just by chance, so a
+// plain digitalRead() can't tell "pulled up" from "floating". Instead:
+//   1. Read the idle level with no internal pull up.
+//   2. If HIGH: drive the pin LOW for 10 us, let go, and read it 20 us later.
+//      A real pull up (the shield's 10K to IOREF) brings it back HIGH within
+//      a few microseconds; a floating pin stays LOW.
+//   3. If LOW: retry with the Uno's internal pull up to tell "no pull up"
+//      from "something is holding it LOW".
+// Driving an I2C line LOW is safe: I2C lines are open drain, so nothing on
+// the bus ever drives them HIGH. (A short LOW pulse on SDA just looks like a
+// START + STOP to any chip on the bus.)
+// Returns 0 = OK, 1 = no shield pull up (try anyway), 2 = stuck (unusable)
 uint8_t lineState(uint8_t pin, const __FlashStringHelper *name) {
-  pinMode(pin, INPUT);         delay(5);
-  bool ext = digitalRead(pin);
-  pinMode(pin, INPUT_PULLUP);  delay(5);
-  bool in  = digitalRead(pin);
   Serial.print(F("  ")); Serial.print(name); Serial.print(F(": "));
-  if (ext)      { Serial.println(F("OK (pulled up by the shield)")); return 0; }
-  if (in)       { Serial.println(F("NO PULL UP from the shield")); return 1; }
+
+  pinMode(pin, INPUT);         delay(5);
+  bool idle = digitalRead(pin);
+
+  if (idle) {
+    pinMode(pin, OUTPUT);  digitalWrite(pin, LOW);  delayMicroseconds(10);
+    pinMode(pin, INPUT);                            delayMicroseconds(20);
+    bool bounced = digitalRead(pin);
+    if (bounced) { Serial.println(F("OK (pulled up by the shield)")); return 0; }
+    Serial.println(F("NOT CONNECTED (floating, no pull up seen)"));
+    return 1;
+  }
+
+  pinMode(pin, INPUT_PULLUP);  delay(5);
+  bool withPullup = digitalRead(pin);
+  pinMode(pin, INPUT);
+  if (withPullup) { Serial.println(F("NO PULL UP from the shield")); return 1; }
   Serial.println(F("STUCK LOW")); return 2;
 }
 
 // If the MPR121 was interrupted mid transfer it can hold SDA low. Clocking
-// SCL up to 9 times usually frees it (standard I2C bus recovery).
+// SCL up to 9 times usually frees it, then a STOP condition (SDA LOW -> HIGH
+// while SCL is HIGH) puts every chip back to idle (standard I2C bus recovery).
+// Wire must be stopped first so the pins are plain GPIO.
 void recoverBus() {
   pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, INPUT_PULLUP);
+  delayMicroseconds(10);
   for (uint8_t i = 0; i < 9 && !digitalRead(SDA); i++) {
     pinMode(SCL, OUTPUT); digitalWrite(SCL, LOW); delayMicroseconds(10);
     pinMode(SCL, INPUT_PULLUP);                   delayMicroseconds(10);
   }
+  // STOP condition
+  pinMode(SDA, OUTPUT); digitalWrite(SDA, LOW);   delayMicroseconds(10);
+  pinMode(SDA, INPUT_PULLUP);                     delayMicroseconds(10);
+}
+
+// Start (or restart) Wire with a timeout so a bad bus can never hang the sketch.
+void startWire() {
+  Wire.begin();
+#if defined(ARDUINO_ARCH_AVR) || defined(WIRE_HAS_TIMEOUT)
+  Wire.setWireTimeout(25000, true);        // 25 ms
+  Wire.clearWireTimeoutFlag();
+#endif
 }
 
 uint8_t checkBusLines() {
@@ -160,15 +191,43 @@ uint8_t checkBusLines() {
 }
 
 // ---------- I2C scan ----------
+// On a timeout: print the address, run bus recovery, restart Wire, retry that
+// address once, then keep scanning. Gives up after MAX_TIMEOUTS so a dead bus
+// doesn't print 112 timeout lines.
+const uint8_t MAX_TIMEOUTS = 5;
+uint8_t scanTimeouts = 0;                    // read by setup() for the hints
+
+uint8_t probe(uint8_t a) {
+  Wire.beginTransmission(a);
+  return Wire.endTransmission();             // 0 = ACK, 2/3 = NACK, 5 = timeout
+}
+
 uint8_t scanI2C() {
   uint8_t found = 0, mpr = 0;
+  scanTimeouts = 0;
   Serial.println(F("Scanning I2C bus..."));
   for (uint8_t a = 0x08; a < 0x78; a++) {
-    Wire.beginTransmission(a);
-    uint8_t err = Wire.endTransmission();
+    uint8_t err = probe(a);
     if (err == 5) {                          // 5 = timeout (AVR Wire)
-      Serial.println(F("  I2C TIMEOUT: the bus is stuck, stopping scan."));
-      break;
+      scanTimeouts++;
+      Serial.print(F("  I2C TIMEOUT at "));
+      hex2(a);
+      Serial.println(F(": running bus recovery and retrying..."));
+      Wire.end();
+      recoverBus();
+      startWire();
+      err = probe(a);
+      if (err == 5) {
+        Serial.println(F("    still timing out, skipping this address."));
+        if (scanTimeouts >= MAX_TIMEOUTS) {
+          Serial.print(F("  "));
+          Serial.print(MAX_TIMEOUTS);
+          Serial.println(F(" timeouts, the bus keeps hanging. Stopping scan."));
+          break;
+        }
+        continue;
+      }
+      Serial.println(F("    recovered."));
     }
     if (err == 0) {
       Serial.print(F("  device at "));
@@ -435,14 +494,16 @@ void setup() {
     Serial.println(F("  and IOREF (first pin of the power header). Trying anyway..."));
   }
 
-  Wire.begin();
-#if defined(ARDUINO_ARCH_AVR) || defined(WIRE_HAS_TIMEOUT)
-  Wire.setWireTimeout(25000, true);        // 25 ms: never hang on a bad bus
-#endif
+  startWire();
 
   i2cAddr = scanI2C();
   if (!i2cAddr) {
     Serial.println(F("MPR121 NOT FOUND. Check:"));
+    if (scanTimeouts) {
+      Serial.println(F("  * the bus HANGS during transfers (timeouts above): something holds"));
+      Serial.println(F("    SCL or SDA LOW once traffic starts. Unplug USB for 5 s, then test"));
+      Serial.println(F("    this shield alone on the Uno (no Music Maker shield stacked)"));
+    }
     Serial.println(F("  * all header pins soldered, especially SDA/SCL next to AREF and IOREF"));
     Serial.println(F("  * shield fully seated on the Uno, with no other shield in between"));
     Serial.println(F("  * board without an IOREF pin? bridge the shield's pull up jumper to 5V"));
