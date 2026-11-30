@@ -405,45 +405,21 @@ void handleTouches() {
   uint16_t now = raw & 0x0FFF;
   if (now == lastTouched) return;
 
+  // Print only newly touched pads, e.g. "Pad 3 touched".
+  // (Touch counts and the pass checklist are still tracked for the 't' command.)
   for (uint8_t i = 0; i < NUM_PADS; i++) {
     uint16_t bit = 1 << i;
     if ((now & bit) && !(lastTouched & bit)) {
       touchStart[i] = millis();
       touchCount[i]++;
-      bool firstTime = !(testedMask & bit);
       testedMask |= bit;
-      timestamp();
-      Serial.print(F("TOUCH    pad ")); pad(i, 2);
-      Serial.print(F("   filtered ")); Serial.print(cap.filteredData(i));
-      Serial.print(F("  baseline ")); Serial.print(cap.baselineData(i));
-      Serial.print(F("  delta ")); Serial.print(padDelta(i));
-      if (firstTime) Serial.print(F("   <- first touch, PASS"));
-      Serial.println();
-    }
-    if (!(now & bit) && (lastTouched & bit)) {
-      uint32_t held = millis() - touchStart[i];
-      timestamp();
-      Serial.print(F("RELEASE  pad ")); pad(i, 2);
-      Serial.print(F("   held ")); Serial.print(held); Serial.print(F(" ms"));
-      Serial.print(F("   (touch #")); Serial.print(touchCount[i]); Serial.println(')');
+      Serial.print(F("Pad "));
+      Serial.print(i);
+      Serial.println(F(" touched"));
     }
   }
-
-  // Which pads are down right now (multi touch is supported)
-  Serial.print(F("            pads down now: "));
-  if (!now) Serial.print(F("none"));
-  for (uint8_t i = 0; i < NUM_PADS; i++) if (now & (1 << i)) { Serial.print(i); Serial.print(' '); }
-  Serial.println();
 
   lastTouched = now;
-
-  if (testedMask == 0x0FFF && !allPassedShown) {
-    allPassedShown = true;
-    line();
-    Serial.println(F("*** ALL 12 PADS PASSED: every electrode detected a touch ***"));
-    line();
-    printProgress();
-  }
 }
 
 void handleCommand(char c) {
