@@ -1,9 +1,245 @@
-void setup() {
-  // put your setup code here, to run once:
+/*
+  Rhythm_Table_Modes: two-mode electronic piano
 
+  Stack (bottom to top):
+    Arduino Uno R3
+    Adafruit "Music Maker" MP3 Shield (#1790, VS1053)
+    Adafruit 12-key capacitive touch shield (MPR121, #2024)
+
+  Pads 0..7 play sounds from the SD card. What they play depends on the mode:
+    Piano mode  : pad 0..7 -> NOTE00.MP3 .. NOTE07.MP3
+    Music mode  : pad 0..7 -> MUSIC01.MP3 .. MUSIC08.MP3 (8-10 second pieces)
+
+  Mode pads:
+    Pad 10 -> Piano mode
+    Pad 11 -> Music mode
+  Pads 8 and 9 are not used. The table starts in Piano mode.
+
+  A sound plays to its end. Touching another pad cuts it off and starts the
+  new sound (one sound at a time). Switching mode stops the current sound.
+
+  Requirements:
+    - The MIDI jumper on the Music Maker must be OPEN (not soldered).
+    - NOTE00..NOTE07.MP3 and MUSIC01..MUSIC08.MP3 are in the top folder of the SD card.
+    - Libraries: Adafruit VS1053, Adafruit MPR121, Adafruit BusIO.
+
+  Serial Monitor (115200 baud): + louder, - quieter, v volume, t touch data, h help
+*/
+
+#include <SPI.h>
+#include <SD.h>
+#include <Wire.h>
+#include <Adafruit_VS1053.h>
+#include <Adafruit_MPR121.h>
+
+// ---------- Music Maker shield pins ----------
+#define SHIELD_RESET  -1   // VS1053 reset is tied to the Arduino reset
+#define SHIELD_CS      7   // VS1053 command chip select
+#define SHIELD_DCS     6   // VS1053 data chip select
+#define CARDCS         4   // microSD chip select
+#define DREQ           3   // VS1053 data request (interrupt pin)
+
+// ---------- Settings ----------
+const uint8_t MPR121_ADDR = 0x5A;   // default touch shield address
+const uint8_t TOUCH_TH    = 12;     // lower = more sensitive
+const uint8_t RELEASE_TH  = 6;      // must be lower than TOUCH_TH
+const uint8_t NUM_PADS    = 12;     // pads on the touch shield
+const uint8_t NUM_SOUNDS  = 8;      // pads 0..7 play sounds
+const uint8_t PIANO_PAD   = 10;     // touch to switch to Piano mode
+const uint8_t MUSIC_PAD   = 11;     // touch to switch to Music mode
+const uint8_t POLL_MS     = 5;      // how often the pads are read
+const uint8_t VOLUME_STEP = 5;      // 5 steps = 2.5 dB
+const uint8_t QUIETEST    = 120;    // -60 dB
+
+// VS1053 volume is attenuation: 0 = loudest, bigger = quieter
+uint8_t volume = 30;
+
+Adafruit_VS1053_FilePlayer player(SHIELD_RESET, SHIELD_CS, SHIELD_DCS, DREQ, CARDCS);
+Adafruit_MPR121 touch = Adafruit_MPR121();
+
+uint16_t lastTouched = 0;
+
+enum Mode { PIANO_MODE, MUSIC_MODE };
+Mode mode = PIANO_MODE;
+
+// Builds the file name for a pad in the given mode:
+//   Piano: pad 0 -> "NOTE00.MP3"    Music: pad 0 -> "MUSIC01.MP3"
+void soundFileName(Mode m, uint8_t pad, char *name) {
+  if (m == PIANO_MODE) {
+    strcpy(name, "NOTE00.MP3");
+    name[4] = '0' + pad / 10;
+    name[5] = '0' + pad % 10;
+  } else {
+    strcpy(name, "MUSIC00.MP3");
+    name[5] = '0' + (pad + 1) / 10;
+    name[6] = '0' + (pad + 1) % 10;
+  }
+}
+
+void halt(const __FlashStringHelper *msg) {
+  Serial.println(msg);
+  while (true) delay(100);
+}
+
+// Stop the note that is playing so the next one starts cleanly.
+// Following the VS1053 datasheet, we ask the chip to cancel and keep feeding
+// it data until it confirms (or 100 ms pass).
+void stopNote() {
+  if (player.stopped()) return;
+
+  noInterrupts();
+  uint16_t mode = player.sciRead(VS1053_REG_MODE);
+  player.sciWrite(VS1053_REG_MODE, mode | VS1053_MODE_SM_CANCEL);
+  interrupts();
+
+  uint32_t start = millis();
+  while (!player.stopped() && millis() - start < 100) {
+    player.feedBuffer();
+    noInterrupts();
+    mode = player.sciRead(VS1053_REG_MODE);
+    interrupts();
+    if (!(mode & VS1053_MODE_SM_CANCEL)) break;
+  }
+  player.stopPlaying();
+}
+
+void playPad(uint8_t pad) {
+  char name[12];
+  soundFileName(mode, pad, name);
+
+  stopNote();
+
+  Serial.print(F("Pad "));
+  Serial.print(pad);
+  Serial.print(F(" -> "));
+  Serial.println(name);
+
+  if (!player.startPlayingFile(name)) {
+    Serial.println(F("  Could not open that file. Check the SD card."));
+  }
+}
+
+void setMode(Mode m) {
+  if (m == mode) return;          // already in this mode
+  stopNote();
+  mode = m;
+  Serial.println(mode == PIANO_MODE ? F("Mode: PIANO") : F("Mode: MUSIC"));
+}
+
+void printVolume() {
+  Serial.print(F("Volume: -"));
+  Serial.print(volume / 2);
+  Serial.print((volume % 2) ? F(".5") : F(".0"));
+  Serial.println(F(" dB"));
+}
+
+void printHelp() {
+  Serial.println(F("Commands: + louder, - quieter, v volume, t touch data, h help"));
+}
+
+// Live numbers for each pad. "drop" is baseline minus reading: it should be
+// near 0 untouched and rise above TOUCH_TH while the pad is touched.
+void printTouchData() {
+  for (uint8_t i = 0; i < NUM_PADS; i++) {
+    Serial.print(F("Pad "));
+    Serial.print(i);
+    Serial.print(F(": baseline "));
+    Serial.print(touch.baselineData(i));
+    Serial.print(F("  reading "));
+    Serial.print(touch.filteredData(i));
+    Serial.print(F("  drop "));
+    Serial.println((int)touch.baselineData(i) - (int)touch.filteredData(i));
+  }
+}
+
+void handleSerial() {
+  if (!Serial.available()) return;
+  char c = Serial.read();
+  if (c == '+' || c == '-') {
+    if (c == '+') volume = (volume > VOLUME_STEP) ? volume - VOLUME_STEP : 0;
+    else          volume = min(volume + VOLUME_STEP, QUIETEST);
+    noInterrupts();
+    player.setVolume(volume, volume);
+    interrupts();
+    printVolume();
+  } else if (c == 'v') {
+    printVolume();
+  } else if (c == 't') {
+    printTouchData();
+  } else if (c == 'h') {
+    printHelp();
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial.println(F("\nRhythm Table modes"));
+
+  if (!player.begin()) halt(F("VS1053 not found. Check the shield is seated."));
+  Serial.println(F("MP3 shield found."));
+
+  if (!SD.begin(CARDCS)) halt(F("SD card failed or not present."));
+  Serial.println(F("SD card OK."));
+
+  // Report any missing sound files
+  uint8_t missing = 0;
+  for (uint8_t m = PIANO_MODE; m <= MUSIC_MODE; m++) {
+    for (uint8_t i = 0; i < NUM_SOUNDS; i++) {
+      char name[12];
+      soundFileName((Mode)m, i, name);
+      if (!SD.exists(name)) {
+        Serial.print(F("Missing file: "));
+        Serial.println(name);
+        missing++;
+      }
+    }
+  }
+  if (missing == 2 * NUM_SOUNDS) halt(F("No sound files on the card."));
+
+  player.setVolume(volume, volume);
+  if (!player.useInterrupt(VS1053_FILEPLAYER_PIN_INT)) {
+    halt(F("DREQ pin is not an interrupt pin."));
+  }
+
+  // Do not touch the pads while this runs: the sensor measures its baseline
+  // Same settings as Capacitive_Sensor_Test: auto configuration ON (last
+  // argument), so the chip tunes the charge current and time for each pad.
+  delay(500);
+  if (!touch.begin(MPR121_ADDR, &Wire, TOUCH_TH, RELEASE_TH, true)) {
+    halt(F("Touch shield not found."));
+  }
+  Wire.setWireTimeout(25000, true);
+  delay(100);                              // let auto config + baseline settle
+  lastTouched = touch.touched();
+  Serial.println(F("Touch shield found."));
+
+  printVolume();
+  printHelp();
+  Serial.println(F("Mode: PIANO"));
+  Serial.println(F("Ready. Pads 0..7 play, pad 10 = Piano mode, pad 11 = Music mode."));
 }
 
 void loop() {
-  // put your main code here, to run repeatedly:
+  handleSerial();
 
+  uint16_t now = touch.touched();
+  uint16_t newTouches = now & ~lastTouched;   // pads that were just touched
+  lastTouched = now;
+
+  // Mode pads win over sound pads if touched at the same instant
+  if (newTouches & (1 << PIANO_PAD)) {
+    setMode(PIANO_MODE);
+  } else if (newTouches & (1 << MUSIC_PAD)) {
+    setMode(MUSIC_MODE);
+  } else {
+    // If several sound pads are touched together, play the lowest one
+    for (uint8_t i = 0; i < NUM_SOUNDS; i++) {
+      if (newTouches & (1 << i)) {
+        playPad(i);
+        break;
+      }
+    }
+  }
+
+  delay(POLL_MS);
 }
