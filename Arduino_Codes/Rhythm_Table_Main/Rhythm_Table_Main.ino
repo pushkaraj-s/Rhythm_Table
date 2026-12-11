@@ -1,5 +1,5 @@
 /*
-  Combined_test: small electronic piano
+  Rhythm_Table_Main: small electronic piano
 
   Stack (bottom to top):
     Arduino Uno R3
