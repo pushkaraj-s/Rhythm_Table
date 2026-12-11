@@ -60,6 +60,14 @@ const uint8_t POLL_MS     = 5;      // how often the pads are read
 // raise SETTLE_MS / LOCKOUT_MS or raise TOUCH_TH above.
 const uint8_t  SETTLE_MS  = 30;
 const uint16_t LOCKOUT_MS = 150;
+
+// ---------- Smooth music transitions (Music mode only) ----------
+// Cutting an MP3 mid-sound makes a click. In Music mode we fade the old track
+// out, flush the decoder, then fade the new track in. Piano mode is unchanged.
+const uint8_t FADE_OUT_MS  = 30;    // old track fades to silence over this time
+const uint8_t FADE_IN_MS   = 25;    // new track fades in over this time
+const uint8_t FADE_STEP_MS = 3;     // time between volume steps
+const uint8_t MUTE_VOLUME  = 254;   // chip volume register value for silence
 const uint8_t VOLUME_STEP = 5;      // 5 steps = 2.5 dB
 const uint8_t QUIETEST    = 120;    // -60 dB
 
@@ -115,25 +123,104 @@ void stopNote() {
   player.stopPlaying();
 }
 
+bool musicActive = false;   // true while a Music mode track was started
+
+// Set the chip volume without colliding with the background feeder
+void setChipVolume(uint8_t v) {
+  noInterrupts();
+  player.setVolume(v, v);
+  interrupts();
+}
+
+// Move the chip volume smoothly from one value to another
+void fadeVolume(uint8_t from, uint8_t to, uint8_t totalMs) {
+  uint8_t steps = totalMs / FADE_STEP_MS;
+  if (steps == 0) steps = 1;
+  for (uint8_t k = 1; k <= steps; k++) {
+    setChipVolume((uint8_t)((int)from + ((int)to - (int)from) * k / steps));
+    delay(FADE_STEP_MS);
+  }
+}
+
+// After a cancel, send the "end fill" bytes the datasheet asks for (2052 of
+// them) so the decoder is completely flushed before the next track.
+void flushDecoder() {
+  noInterrupts();
+  player.sciWrite(VS1053_REG_WRAMADDR, 0x1E06);   // endFillByte location
+  uint8_t fill = player.sciRead(VS1053_REG_WRAM) & 0xFF;
+  interrupts();
+
+  uint8_t chunk[32];
+  memset(chunk, fill, sizeof(chunk));
+  for (uint8_t i = 0; i < 65; i++) {              // 65 x 32 = 2080 bytes
+    uint32_t start = millis();
+    while (!player.readyForData() && millis() - start < 20) { }
+    player.playData(chunk, sizeof(chunk));
+  }
+}
+
+// Stop a Music track without a click: fade out, cancel, flush, restore volume
+void stopMusicSmooth() {
+  if (!musicActive) return;
+  musicActive = false;
+  if (player.stopped()) { setChipVolume(volume); return; }
+
+  fadeVolume(volume, MUTE_VOLUME, FADE_OUT_MS);   // 1. fade out
+
+  noInterrupts();                                 // 2. ask the chip to cancel
+  uint16_t m = player.sciRead(VS1053_REG_MODE);
+  player.sciWrite(VS1053_REG_MODE, m | VS1053_MODE_SM_CANCEL);
+  interrupts();
+  uint32_t start = millis();
+  while (!player.stopped() && millis() - start < 100) {
+    player.feedBuffer();
+    noInterrupts();
+    m = player.sciRead(VS1053_REG_MODE);
+    interrupts();
+    if (!(m & VS1053_MODE_SM_CANCEL)) break;
+  }
+  player.stopPlaying();                           // closes the file
+  flushDecoder();                                 // 3. flush the decoder
+
+  setChipVolume(volume);                          // back to normal (nothing is playing)
+}
+
+// Start a Music track silent, then fade it in
+bool startMusicSmooth(const char *name) {
+  setChipVolume(MUTE_VOLUME);
+  bool ok = player.startPlayingFile(name);
+  if (ok) {
+    musicActive = true;
+    fadeVolume(MUTE_VOLUME, volume, FADE_IN_MS);
+  } else {
+    setChipVolume(volume);
+  }
+  return ok;
+}
+
 void playPad(uint8_t pad) {
   char name[12];
   soundFileName(mode, pad, name);
 
-  stopNote();
+  if (mode == MUSIC_MODE) stopMusicSmooth();
+  else                    stopNote();
 
   Serial.print(F("Pad "));
   Serial.print(pad);
   Serial.print(F(" -> "));
   Serial.println(name);
 
-  if (!player.startPlayingFile(name)) {
+  bool ok = (mode == MUSIC_MODE) ? startMusicSmooth(name)
+                                 : player.startPlayingFile(name);
+  if (!ok) {
     Serial.println(F("  Could not open that file. Check the SD card."));
   }
 }
 
 void setMode(Mode m) {
   if (m == mode) return;          // already in this mode
-  stopNote();
+  if (musicActive) stopMusicSmooth();
+  else             stopNote();
   mode = m;
   Serial.println(mode == PIANO_MODE ? F("Mode: PIANO") : F("Mode: MUSIC"));
 }
