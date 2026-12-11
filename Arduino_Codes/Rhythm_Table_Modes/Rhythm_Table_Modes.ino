@@ -48,6 +48,18 @@ const uint8_t NUM_SOUNDS  = 8;      // pads 0..7 play sounds
 const uint8_t PIANO_PAD   = 10;     // touch to switch to Piano mode
 const uint8_t MUSIC_PAD   = 11;     // touch to switch to Music mode
 const uint8_t POLL_MS     = 5;      // how often the pads are read
+
+// ---------- False-touch protection (neighbouring pads) ----------
+// Touching one pad can also disturb the pads next to it. To avoid playing the
+// wrong pad:
+//  1. SETTLE_MS: after a first touch, wait this long and see which pads are
+//     touched, then keep only the STRONGEST touch (biggest signal drop).
+//  2. LOCKOUT_MS: after a pad triggers, ignore new touches for this long.
+//  3. A new touch right next to a pad that is still held is ignored.
+// If real touches feel late, lower SETTLE_MS. If wrong pads still trigger,
+// raise SETTLE_MS / LOCKOUT_MS or raise TOUCH_TH above.
+const uint8_t  SETTLE_MS  = 30;
+const uint16_t LOCKOUT_MS = 150;
 const uint8_t VOLUME_STEP = 5;      // 5 steps = 2.5 dB
 const uint8_t QUIETEST    = 120;    // -60 dB
 
@@ -219,26 +231,61 @@ void setup() {
   Serial.println(F("Ready. Pads 0..7 play, pad 10 = Piano mode, pad 11 = Music mode."));
 }
 
+// Pads that do something: sound pads 0..7 and the two mode pads
+const uint16_t USED_PADS = 0x00FF | (1 << PIANO_PAD) | (1 << MUSIC_PAD);
+
+bool     settling    = false;    // waiting for the touch to settle
+uint16_t settleMask  = 0;        // pads that were newly touched in this window
+uint32_t settleStart = 0;
+uint32_t lastTrigger = 0;
+
+// How hard a pad is touched: baseline minus current reading
+int padStrength(uint8_t i) {
+  return (int)touch.baselineData(i) - (int)touch.filteredData(i);
+}
+
+// Called once the touch has settled: pick the one pad that was really touched
+void decideTouch(uint16_t now) {
+  uint16_t candidates = settleMask & now;                // still touched
+  uint16_t held = now & USED_PADS & ~settleMask;         // touched before this window
+
+  if (millis() - lastTrigger < LOCKOUT_MS) return;       // too soon after the last one
+
+  int8_t best = -1;
+  int bestStrength = 0;
+  for (uint8_t i = 0; i < NUM_PADS; i++) {
+    if (!(candidates & (1 << i))) continue;
+    // ignore a pad right next to a pad that is still held
+    if ((i > 0 && (held & (1 << (i - 1)))) || (held & (1 << (i + 1)))) continue;
+    int st = padStrength(i);
+    if (best < 0 || st > bestStrength) { best = i; bestStrength = st; }
+  }
+  if (best < 0) return;
+
+  lastTrigger = millis();
+  if (best == PIANO_PAD)      setMode(PIANO_MODE);
+  else if (best == MUSIC_PAD) setMode(MUSIC_MODE);
+  else                        playPad(best);
+
+  Serial.print(F("  (signal "));
+  Serial.print(bestStrength);
+  Serial.println(')');
+}
+
 void loop() {
   handleSerial();
 
   uint16_t now = touch.touched();
-  uint16_t newTouches = now & ~lastTouched;   // pads that were just touched
+  uint16_t newTouches = now & ~lastTouched & USED_PADS;  // pads just touched
   lastTouched = now;
 
-  // Mode pads win over sound pads if touched at the same instant
-  if (newTouches & (1 << PIANO_PAD)) {
-    setMode(PIANO_MODE);
-  } else if (newTouches & (1 << MUSIC_PAD)) {
-    setMode(MUSIC_MODE);
-  } else {
-    // If several sound pads are touched together, play the lowest one
-    for (uint8_t i = 0; i < NUM_SOUNDS; i++) {
-      if (newTouches & (1 << i)) {
-        playPad(i);
-        break;
-      }
-    }
+  if (newTouches) {
+    if (!settling) { settling = true; settleStart = millis(); settleMask = 0; }
+    settleMask |= newTouches;
+  }
+  if (settling && millis() - settleStart >= SETTLE_MS) {
+    settling = false;
+    decideTouch(now);
   }
 
   delay(POLL_MS);
