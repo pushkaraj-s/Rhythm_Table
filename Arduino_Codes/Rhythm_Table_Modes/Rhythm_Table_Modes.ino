@@ -23,6 +23,9 @@
     - NOTE00..NOTE07.MP3 and MUSIC01..MUSIC08.MP3 are in the top folder of the SD card.
     - Libraries: Adafruit VS1053, Adafruit MPR121, Adafruit BusIO.
 
+  Volume knob: potentiometer wiper on A0, outer legs on 5V and GND
+  (clockwise = louder). Serial +/- also work until the knob is moved.
+
   Serial Monitor (115200 baud): + louder, - quieter, v volume, t touch data, h help
 */
 
@@ -71,8 +74,17 @@ const uint8_t MUTE_VOLUME  = 254;   // chip volume register value for silence
 const uint8_t VOLUME_STEP = 5;      // 5 steps = 2.5 dB
 const uint8_t QUIETEST    = 120;    // -60 dB
 
+// ---------- Volume knob (potentiometer) ----------
+// Wiper to A0, outer legs to 5V and GND. Turn clockwise = louder.
+// (If it works backwards, swap the two outer legs.)
+const uint8_t  VOLUME_POT   = A0;
+const uint8_t  POT_POLL_MS  = 30;   // how often the knob is read
+const uint8_t  POT_DEADBAND = 2;    // ignore changes smaller than this (stops flicker)
+
 // VS1053 volume is attenuation: 0 = loudest, bigger = quieter
 uint8_t volume = 30;
+uint8_t lastPotVolume = 30;         // last volume that came from the knob
+uint32_t lastPotRead = 0;
 
 Adafruit_VS1053_FilePlayer player(SHIELD_RESET, SHIELD_CS, SHIELD_DCS, DREQ, CARDCS);
 Adafruit_MPR121 touch = Adafruit_MPR121();
@@ -232,6 +244,28 @@ void printVolume() {
   Serial.println(F(" dB"));
 }
 
+// Knob position as a chip volume value: fully counter-clockwise = QUIETEST,
+// fully clockwise = 0 (loudest). Averages 4 readings to reduce noise.
+uint8_t readPotVolume() {
+  uint16_t sum = 0;
+  for (uint8_t i = 0; i < 4; i++) sum += analogRead(VOLUME_POT);
+  uint16_t raw = sum / 4;                                   // 0..1023
+  return (uint8_t)((uint32_t)(1023 - raw) * QUIETEST / 1023);
+}
+
+// Apply the knob when it has moved. Serial +/- still work until the knob moves.
+void updateVolumeKnob() {
+  if (millis() - lastPotRead < POT_POLL_MS) return;
+  lastPotRead = millis();
+
+  uint8_t v = readPotVolume();
+  if (abs((int)v - (int)lastPotVolume) < POT_DEADBAND) return;
+  lastPotVolume = v;
+  volume = v;
+  setChipVolume(volume);
+  printVolume();
+}
+
 void printHelp() {
   Serial.println(F("Commands: + louder, - quieter, v volume, t touch data, h help"));
 }
@@ -295,6 +329,7 @@ void setup() {
   }
   if (missing == 2 * NUM_SOUNDS) halt(F("No sound files on the card."));
 
+  volume = lastPotVolume = readPotVolume();   // start at the knob position
   player.setVolume(volume, volume);
   if (!player.useInterrupt(VS1053_FILEPLAYER_PIN_INT)) {
     halt(F("DREQ pin is not an interrupt pin."));
@@ -361,6 +396,7 @@ void decideTouch(uint16_t now) {
 
 void loop() {
   handleSerial();
+  updateVolumeKnob();
 
   uint16_t now = touch.touched();
   uint16_t newTouches = now & ~lastTouched & USED_PADS;  // pads just touched
