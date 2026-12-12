@@ -79,6 +79,7 @@ const uint8_t QUIETEST    = 120;    // -60 dB
 // (If it works backwards, swap the two outer legs.)
 const uint8_t  VOLUME_POT   = A0;
 const uint8_t  POT_POLL_MS  = 30;   // how often the knob is read
+const uint8_t  POT_QUIETEST = 60;   // knob range: 0 (loudest) .. 60 = -30 dB (quietest)
 const uint8_t  POT_DEADBAND = 2;    // ignore changes smaller than this (stops flicker)
 
 // VS1053 volume is attenuation: 0 = loudest, bigger = quieter
@@ -244,13 +245,13 @@ void printVolume() {
   Serial.println(F(" dB"));
 }
 
-// Knob position as a chip volume value: fully counter-clockwise = QUIETEST,
+// Knob position as a chip volume value: fully counter-clockwise = POT_QUIETEST,
 // fully clockwise = 0 (loudest). Averages 4 readings to reduce noise.
 uint8_t readPotVolume() {
   uint16_t sum = 0;
   for (uint8_t i = 0; i < 4; i++) sum += analogRead(VOLUME_POT);
   uint16_t raw = sum / 4;                                   // 0..1023
-  return (uint8_t)((uint32_t)(1023 - raw) * QUIETEST / 1023);
+  return (uint8_t)((uint32_t)(1023 - raw) * POT_QUIETEST / 1023);
 }
 
 // Apply the knob when it has moved. Serial +/- still work until the knob moves.
