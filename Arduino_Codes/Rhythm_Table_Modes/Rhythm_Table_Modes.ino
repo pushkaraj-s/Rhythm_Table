@@ -15,8 +15,8 @@
     D9 -> Music mode
   Pads 8..11 are not used. The table starts in Piano mode.
 
-  Button LEDs (12 V, switched by a relay module). An LED is on only while its
-  button is held down:
+  Button LEDs (12 V, switched by a relay module). The LED of the current
+  mode stays on; the other is off:
     D5  -> relay IN1 (Piano button LED)
     D10 -> relay IN2 (Music button LED)
   Relay module: VCC to 5V, GND to GND. For each LED: 12 V + -> relay COM,
@@ -62,10 +62,10 @@ const uint8_t NUM_BUTTONS = 2;                       // 0 = Piano, 1 = Music
 const uint8_t BUTTON_PINS[NUM_BUTTONS] = { 8, 9 };
 const uint8_t RELAY_PINS[NUM_BUTTONS]  = { 5, 10 };
 const uint8_t DEBOUNCE_MS = 30;
-// Most relay modules switch on with LOW. If the LEDs are lit when the button
-// is NOT pressed, swap these two values.
-const uint8_t RELAY_ON  = LOW;
-const uint8_t RELAY_OFF = HIGH;
+// This relay module switches on with HIGH. If the wrong LED is lit for a mode
+// (both inverted), swap these two values.
+const uint8_t RELAY_ON  = HIGH;
+const uint8_t RELAY_OFF = LOW;
 
 // ---------- False-touch protection (neighbouring pads) ----------
 // Touching one pad can also disturb the pads next to it. To avoid playing the
@@ -245,11 +245,20 @@ void playPad(uint8_t pad) {
   }
 }
 
+// Light the LED of the current mode and turn the other one off
+void showMode() {
+  for (uint8_t i = 0; i < NUM_BUTTONS; i++) {
+    bool active = (i == 0) == (mode == PIANO_MODE);
+    digitalWrite(RELAY_PINS[i], active ? RELAY_ON : RELAY_OFF);
+  }
+}
+
 void setMode(Mode m) {
   if (m == mode) return;          // already in this mode
   if (musicActive) stopMusicSmooth();
   else             stopNote();
   mode = m;
+  showMode();
   Serial.println(mode == PIANO_MODE ? F("Mode: PIANO") : F("Mode: MUSIC"));
 }
 
@@ -263,9 +272,10 @@ void setupButtons() {
     digitalWrite(RELAY_PINS[i], RELAY_OFF);   // set before OUTPUT: no flash at start
     pinMode(RELAY_PINS[i], OUTPUT);
   }
+  showMode();                                 // Piano LED on at start
 }
 
-// LED follows its button; a new press also selects the mode
+// A new press selects the mode (setMode also switches the LEDs)
 void updateButtons() {
   for (uint8_t i = 0; i < NUM_BUTTONS; i++) {
     bool pressed = digitalRead(BUTTON_PINS[i]) == LOW;
@@ -275,7 +285,6 @@ void updateButtons() {
     }
     if (pressed == buttonDown[i] || millis() - buttonChange[i] < DEBOUNCE_MS) continue;
     buttonDown[i] = pressed;
-    digitalWrite(RELAY_PINS[i], pressed ? RELAY_ON : RELAY_OFF);
     if (pressed) setMode(i == 0 ? PIANO_MODE : MUSIC_MODE);
   }
 }
