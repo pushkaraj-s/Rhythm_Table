@@ -10,10 +10,17 @@
     Piano mode  : pad 0..7 -> NOTE00.MP3 .. NOTE07.MP3
     Music mode  : pad 0..7 -> MUSIC01.MP3 .. MUSIC08.MP3 (8-10 second pieces)
 
-  Mode pads:
-    Pad 10 -> Piano mode
-    Pad 11 -> Music mode
-  Pads 8 and 9 are not used. The table starts in Piano mode.
+  Mode buttons (arcade buttons, each between the pin and GND):
+    D8 -> Piano mode
+    D9 -> Music mode
+  Pads 8..11 are not used. The table starts in Piano mode.
+
+  Button LEDs (12 V, switched by a relay module). An LED is on only while its
+  button is held down:
+    D5  -> relay IN1 (Piano button LED)
+    D10 -> relay IN2 (Music button LED)
+  Relay module: VCC to 5V, GND to GND. For each LED: 12 V + -> relay COM,
+  relay NO -> LED +, LED - -> 12 V supply -. Keep 12 V off the Arduino pins.
 
   A sound plays to its end. Touching another pad cuts it off and starts the
   new sound (one sound at a time). Switching mode stops the current sound.
@@ -48,9 +55,17 @@ const uint8_t TOUCH_TH    = 12;     // lower = more sensitive
 const uint8_t RELEASE_TH  = 6;      // must be lower than TOUCH_TH
 const uint8_t NUM_PADS    = 12;     // pads on the touch shield
 const uint8_t NUM_SOUNDS  = 8;      // pads 0..7 play sounds
-const uint8_t PIANO_PAD   = 10;     // touch to switch to Piano mode
-const uint8_t MUSIC_PAD   = 11;     // touch to switch to Music mode
 const uint8_t POLL_MS     = 5;      // how often the pads are read
+
+// ---------- Mode buttons and their LEDs ----------
+const uint8_t NUM_BUTTONS = 2;                       // 0 = Piano, 1 = Music
+const uint8_t BUTTON_PINS[NUM_BUTTONS] = { 8, 9 };
+const uint8_t RELAY_PINS[NUM_BUTTONS]  = { 5, 10 };
+const uint8_t DEBOUNCE_MS = 30;
+// Most relay modules switch on with LOW. If the LEDs are lit when the button
+// is NOT pressed, swap these two values.
+const uint8_t RELAY_ON  = LOW;
+const uint8_t RELAY_OFF = HIGH;
 
 // ---------- False-touch protection (neighbouring pads) ----------
 // Touching one pad can also disturb the pads next to it. To avoid playing the
@@ -238,6 +253,33 @@ void setMode(Mode m) {
   Serial.println(mode == PIANO_MODE ? F("Mode: PIANO") : F("Mode: MUSIC"));
 }
 
+bool     buttonDown[NUM_BUTTONS]    = { false, false };  // debounced state
+bool     buttonReading[NUM_BUTTONS] = { false, false };  // last raw state
+uint32_t buttonChange[NUM_BUTTONS]  = { 0, 0 };
+
+void setupButtons() {
+  for (uint8_t i = 0; i < NUM_BUTTONS; i++) {
+    pinMode(BUTTON_PINS[i], INPUT_PULLUP);
+    digitalWrite(RELAY_PINS[i], RELAY_OFF);   // set before OUTPUT: no flash at start
+    pinMode(RELAY_PINS[i], OUTPUT);
+  }
+}
+
+// LED follows its button; a new press also selects the mode
+void updateButtons() {
+  for (uint8_t i = 0; i < NUM_BUTTONS; i++) {
+    bool pressed = digitalRead(BUTTON_PINS[i]) == LOW;
+    if (pressed != buttonReading[i]) {
+      buttonReading[i] = pressed;
+      buttonChange[i] = millis();
+    }
+    if (pressed == buttonDown[i] || millis() - buttonChange[i] < DEBOUNCE_MS) continue;
+    buttonDown[i] = pressed;
+    digitalWrite(RELAY_PINS[i], pressed ? RELAY_ON : RELAY_OFF);
+    if (pressed) setMode(i == 0 ? PIANO_MODE : MUSIC_MODE);
+  }
+}
+
 void printVolume() {
   Serial.print(F("Volume: -"));
   Serial.print(volume / 2);
@@ -308,6 +350,7 @@ void handleSerial() {
 void setup() {
   Serial.begin(115200);
   Serial.println(F("\nRhythm Table modes"));
+  setupButtons();
 
   if (!player.begin()) halt(F("VS1053 not found. Check the shield is seated."));
   Serial.println(F("MP3 shield found."));
@@ -351,11 +394,11 @@ void setup() {
   printVolume();
   printHelp();
   Serial.println(F("Mode: PIANO"));
-  Serial.println(F("Ready. Pads 0..7 play, pad 10 = Piano mode, pad 11 = Music mode."));
+  Serial.println(F("Ready. Pads 0..7 play, buttons choose Piano or Music mode."));
 }
 
-// Pads that do something: sound pads 0..7 and the two mode pads
-const uint16_t USED_PADS = 0x00FF | (1 << PIANO_PAD) | (1 << MUSIC_PAD);
+// Pads that do something: sound pads 0..7
+const uint16_t USED_PADS = 0x00FF;
 
 bool     settling    = false;    // waiting for the touch to settle
 uint16_t settleMask  = 0;        // pads that were newly touched in this window
@@ -386,9 +429,7 @@ void decideTouch(uint16_t now) {
   if (best < 0) return;
 
   lastTrigger = millis();
-  if (best == PIANO_PAD)      setMode(PIANO_MODE);
-  else if (best == MUSIC_PAD) setMode(MUSIC_MODE);
-  else                        playPad(best);
+  playPad(best);
 
   Serial.print(F("  (signal "));
   Serial.print(bestStrength);
@@ -398,6 +439,7 @@ void decideTouch(uint16_t now) {
 void loop() {
   handleSerial();
   updateVolumeKnob();
+  updateButtons();
 
   uint16_t now = touch.touched();
   uint16_t newTouches = now & ~lastTouched & USED_PADS;  // pads just touched
